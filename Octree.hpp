@@ -127,16 +127,20 @@ struct L2Distance
 {
   static inline float compute(const PointT& p, const PointT& q)
   {
-    float diff1 = get<0>(p) - get<0>(q);
-    float diff2 = get<1>(p) - get<1>(q);
-    float diff3 = get<2>(p) - get<2>(q);
+    double diff1 = get<0>(p) - get<0>(q);
+    double diff2 = get<1>(p) - get<1>(q);
+    double diff3 = get<2>(p) - get<2>(q);
 
-    return std::pow(diff1, 2) + std::pow(diff2, 2) + std::pow(diff3, 2);
+    return static_cast<float>(diff1 * diff1 + diff2 * diff2 + diff3 * diff3);
   }
 
   static inline float norm(float x, float y, float z)
   {
-    return std::pow(x, 2) + std::pow(y, 2) + std::pow(z, 2);
+    double dx = x;
+    double dy = y;
+    double dz = z;
+
+    return static_cast<float>(dx * dx + dy * dy + dz * dz);
   }
 
   static inline float sqr(float r)
@@ -321,6 +325,10 @@ class Octree
    */
   template <typename Distance>
   static bool overlaps(const PointT& query, float radius, float sqRadius, const Octant* o);
+
+  /** \brief return 8-bit mask of non-null children of octant that overlap search ball S(q,r) **/
+  template <typename Distance>
+  static inline uint32_t overlappingChildren(const PointT& query, float radius, float sqrRadius, const Octant* octant);
 
   /** \brief test if search ball S(q,r) contains octant
    *
@@ -595,10 +603,12 @@ void Octree<PointT, ContainerT>::radiusNeighbors(const Octant* octant, const Poi
   if (contains<Distance>(query, sqrRadius, octant))
   {
     uint32_t idx = octant->start;
-    for (uint32_t i = 0; i < octant->size; ++i)
+    const uint32_t size = octant->size;
+    const uint32_t* successors = size > 0 ? &successors_[0] : 0;
+    for (uint32_t i = 0; i < size; ++i)
     {
       resultIndices.push_back(idx);
-      idx = successors_[idx];
+      idx = successors[idx];
     }
 
     return;  // early pruning.
@@ -607,23 +617,24 @@ void Octree<PointT, ContainerT>::radiusNeighbors(const Octant* octant, const Poi
   if (octant->isLeaf)
   {
     uint32_t idx = octant->start;
-    for (uint32_t i = 0; i < octant->size; ++i)
+    const uint32_t size = octant->size;
+    const uint32_t* successors = size > 0 ? &successors_[0] : 0;
+    for (uint32_t i = 0; i < size; ++i)
     {
       const PointT& p = points[idx];
       float dist = Distance::compute(query, p);
       if (dist < sqrRadius) resultIndices.push_back(idx);
-      idx = successors_[idx];
+      idx = successors[idx];
     }
 
     return;
   }
 
-  // check whether child nodes are in range.
-  for (uint32_t c = 0; c < 8; ++c)
+  // check whether child nodes are in range without dereferencing pruned children.
+  uint32_t mask = overlappingChildren<Distance>(query, radius, sqrRadius, octant);
+  for (uint32_t c = 0; mask != 0; ++c, mask >>= 1)
   {
-    if (octant->child[c] == 0) continue;
-    if (!overlaps<Distance>(query, radius, sqrRadius, octant->child[c])) continue;
-    radiusNeighbors<Distance>(octant->child[c], query, radius, sqrRadius, resultIndices);
+    if (mask & 1u) radiusNeighbors<Distance>(octant->child[c], query, radius, sqrRadius, resultIndices);
   }
 }
 
@@ -639,11 +650,13 @@ void Octree<PointT, ContainerT>::radiusNeighbors(const Octant* octant, const Poi
   if (contains<Distance>(query, sqrRadius, octant))
   {
     uint32_t idx = octant->start;
-    for (uint32_t i = 0; i < octant->size; ++i)
+    const uint32_t size = octant->size;
+    const uint32_t* successors = size > 0 ? &successors_[0] : 0;
+    for (uint32_t i = 0; i < size; ++i)
     {
       resultIndices.push_back(idx);
       distances.push_back(Distance::compute(query, points[idx]));
-      idx = successors_[idx];
+      idx = successors[idx];
     }
 
     return;  // early pruning.
@@ -652,7 +665,9 @@ void Octree<PointT, ContainerT>::radiusNeighbors(const Octant* octant, const Poi
   if (octant->isLeaf)
   {
     uint32_t idx = octant->start;
-    for (uint32_t i = 0; i < octant->size; ++i)
+    const uint32_t size = octant->size;
+    const uint32_t* successors = size > 0 ? &successors_[0] : 0;
+    for (uint32_t i = 0; i < size; ++i)
     {
       const PointT& p = points[idx];
       float dist = Distance::compute(query, p);
@@ -661,18 +676,17 @@ void Octree<PointT, ContainerT>::radiusNeighbors(const Octant* octant, const Poi
         resultIndices.push_back(idx);
         distances.push_back(dist);
       }
-      idx = successors_[idx];
+      idx = successors[idx];
     }
 
     return;
   }
 
-  // check whether child nodes are in range.
-  for (uint32_t c = 0; c < 8; ++c)
+  // check whether child nodes are in range without dereferencing pruned children.
+  uint32_t mask = overlappingChildren<Distance>(query, radius, sqrRadius, octant);
+  for (uint32_t c = 0; mask != 0; ++c, mask >>= 1)
   {
-    if (octant->child[c] == 0) continue;
-    if (!overlaps<Distance>(query, radius, sqrRadius, octant->child[c])) continue;
-    radiusNeighbors<Distance>(octant->child[c], query, radius, sqrRadius, resultIndices, distances);
+    if (mask & 1u) radiusNeighbors<Distance>(octant->child[c], query, radius, sqrRadius, resultIndices, distances);
   }
 }
 
@@ -700,6 +714,59 @@ void Octree<PointT, ContainerT>::radiusNeighbors(const PointT& query, float radi
 
   float sqrRadius = Distance::sqr(radius);  // "squared" radius
   radiusNeighbors<Distance>(root_, query, radius, sqrRadius, resultIndices, distances);
+}
+
+template <typename PointT, typename ContainerT>
+template <typename Distance>
+inline uint32_t Octree<PointT, ContainerT>::overlappingChildren(const PointT& query, float radius, float sqrRadius,
+                                                                const Octant* octant)
+{
+  static const float factor[] = {-0.5f, 0.5f};
+  const float extent = octant->extent;
+  const float childExtent = 0.5f * extent;
+  const float maxdist = radius + childExtent;
+
+  const float qx = get<0>(query);
+  const float qy = get<1>(query);
+  const float qz = get<2>(query);
+
+  const float dx[2] = {std::abs(qx - (octant->x + factor[0] * extent)),
+                       std::abs(qx - (octant->x + factor[1] * extent))};
+  const float dy[2] = {std::abs(qy - (octant->y + factor[0] * extent)),
+                       std::abs(qy - (octant->y + factor[1] * extent))};
+  const float dz[2] = {std::abs(qz - (octant->z + factor[0] * extent)),
+                       std::abs(qz - (octant->z + factor[1] * extent))};
+
+  const bool xOk[2] = {!(dx[0] > maxdist), !(dx[1] > maxdist)};
+  const bool yOk[2] = {!(dy[0] > maxdist), !(dy[1] > maxdist)};
+  const bool zOk[2] = {!(dz[0] > maxdist), !(dz[1] > maxdist)};
+
+  uint32_t mask = 0;
+  for (uint32_t bz = 0; bz < 2; ++bz)
+  {
+    if (!zOk[bz]) continue;
+    const int32_t zLess = (dz[bz] < childExtent);
+    const float ez = std::max(dz[bz] - childExtent, 0.0f);
+    for (uint32_t by = 0; by < 2; ++by)
+    {
+      if (!yOk[by]) continue;
+      const int32_t yzLess = zLess + (dy[by] < childExtent);
+      const float ey = std::max(dy[by] - childExtent, 0.0f);
+      const uint32_t yzBase = (bz << 2) | (by << 1);
+      for (uint32_t bx = 0; bx < 2; ++bx)
+      {
+        if (!xOk[bx]) continue;
+        const uint32_t c = yzBase | bx;
+        if (octant->child[c] == 0) continue;
+        if (yzLess + (dx[bx] < childExtent) > 1 ||
+            Distance::norm(std::max(dx[bx] - childExtent, 0.0f), ey, ez) < sqrRadius)
+        {
+          mask |= (1u << c);
+        }
+      }
+    }
+  }
+  return mask;
 }
 
 template <typename PointT, typename ContainerT>
