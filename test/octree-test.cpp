@@ -97,6 +97,12 @@ class OctreeTest : public ::testing::Test
   {
     return unibn::Octree<Point3f>::template overlaps<Distance>(query, radius, sqRadius, o);
   }
+
+  template <typename Distance>
+  uint32_t overlappingChildren(const Point3f& query, float radius, float sqRadius, const Octant* o)
+  {
+    return unibn::Octree<Point3f>::template overlappingChildren<Distance>(query, radius, sqRadius, o);
+  }
 };
 
 template <typename PointT>
@@ -551,6 +557,167 @@ TEST_F(OctreeTest, OverlapTest)
   radius = 0.025;
 
   ASSERT_FALSE(overlaps<unibn::L2Distance<Point3f> >(query, radius, radius * radius, &octant));
+}
+
+TEST_F(OctreeTest, L2DistancePrecisionAndEdgeCases)
+{
+  // Exact values and double-accumulated rounding.
+  ASSERT_FLOAT_EQ(169.0f, unibn::L2Distance<Point3f>::norm(3.0f, 4.0f, 12.0f));
+  ASSERT_FLOAT_EQ(169.0f, unibn::L2Distance<Point3f>::compute(Point3f(1.0f, 2.0f, 3.0f), Point3f(4.0f, 6.0f, 15.0f)));
+
+  // Values where double-precision squaring and accumulation differ from float-only squaring:
+  // in float, a*a + b*b + c*c rounds intermediate squares and sum differently from double.
+  const float a = 3.1f;
+  const float b = 3.3f;
+  const float c = 3.7f;
+  const double expected = static_cast<double>(a) * a + static_cast<double>(b) * b + static_cast<double>(c) * c;
+  const float floatOnly = a * a + b * b + c * c;
+  ASSERT_NE(static_cast<float>(expected), floatOnly);
+  ASSERT_EQ(static_cast<float>(expected), unibn::L2Distance<Point3f>::norm(a, b, c));
+  ASSERT_EQ(static_cast<float>(expected),
+            unibn::L2Distance<Point3f>::compute(Point3f(a, b, c), Point3f(0.0f, 0.0f, 0.0f)));
+
+  // Signed zero, subnormals, infinity, and NaN (C++03-compatible checks).
+  ASSERT_EQ(0.0f, unibn::L2Distance<Point3f>::norm(-0.0f, 0.0f, -0.0f));
+  const float tiny = std::numeric_limits<float>::denorm_min();
+  ASSERT_EQ(0.0f, unibn::L2Distance<Point3f>::norm(tiny, tiny, tiny));
+  const float inf = std::numeric_limits<float>::infinity();
+  ASSERT_EQ(inf, unibn::L2Distance<Point3f>::norm(-inf, 0.0f, 0.0f));
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float nanNorm = unibn::L2Distance<Point3f>::norm(nan, 1.0f, 2.0f);
+  ASSERT_TRUE(nanNorm != nanNorm);
+  const float nanComp = unibn::L2Distance<Point3f>::compute(Point3f(nan, 0.0f, 0.0f), Point3f(0.0f, 0.0f, 0.0f));
+  ASSERT_TRUE(nanComp != nanComp);
+}
+
+TEST_F(OctreeTest, RadiusNeighborsDistancesAndChildCulling)
+{
+  // Empty and single-point octrees.
+  unibn::Octree<Point3f> emptyOctree;
+  std::vector<uint32_t> emptyIdx;
+  std::vector<float> emptyDist;
+  emptyOctree.radiusNeighbors<unibn::L2Distance<Point3f> >(Point3f(0.0f, 0.0f, 0.0f), 1.0f, emptyIdx, emptyDist);
+  ASSERT_TRUE(emptyIdx.empty());
+  ASSERT_TRUE(emptyDist.empty());
+
+  std::vector<Point3f> singlePt;
+  singlePt.push_back(Point3f(1.0f, -2.0f, 3.0f));
+  unibn::Octree<Point3f> singleOctree;
+  singleOctree.initialize(singlePt);
+  singleOctree.radiusNeighbors<unibn::L2Distance<Point3f> >(Point3f(1.0f, -2.0f, 3.0f), 0.5f, emptyIdx, emptyDist);
+  ASSERT_EQ(1u, emptyIdx.size());
+  ASSERT_EQ(0u, emptyIdx[0]);
+  ASSERT_EQ(0.0f, emptyDist[0]);
+
+  // Dense random cloud exercising partial overlap culling and full contains pruning across norms.
+  uint32_t N = 1500;
+  std::vector<Point3f> points;
+  randomPoints(points, N, 4242);
+
+  NaiveNeighborSearch<Point3f> bruteforce;
+  bruteforce.initialize(points);
+  unibn::Octree<Point3f> octree;
+  octree.initialize(points, unibn::OctreeParams(16, false, 0.0f));
+
+  // Verify overlappingChildren matches per-child overlaps() across every internal node.
+  const Octant* root = getRoot(octree);
+  ASSERT_TRUE(root != 0);
+  {
+    std::queue<const Octant*> q;
+    q.push(root);
+    const Point3f probes[3] = {Point3f(0.0f, 0.0f, 0.0f), Point3f(2.5f, -1.75f, 3.1f), Point3f(-4.9f, 4.9f, -4.9f)};
+    const float probeRadii[3] = {0.35f, 1.5f, 4.0f};
+    while (!q.empty())
+    {
+      const Octant* node = q.front();
+      q.pop();
+      if (node->isLeaf) continue;
+      for (uint32_t p = 0; p < 3; ++p)
+      {
+        for (uint32_t r = 0; r < 3; ++r)
+        {
+          float rad = probeRadii[r];
+          uint32_t expectedL2 = 0;
+          uint32_t expectedL1 = 0;
+          for (uint32_t c = 0; c < 8; ++c)
+          {
+            if (node->child[c] == 0) continue;
+            if (overlaps<unibn::L2Distance<Point3f> >(probes[p], rad, rad * rad, node->child[c]))
+              expectedL2 |= (1u << c);
+            if (overlaps<unibn::L1Distance<Point3f> >(probes[p], rad, rad, node->child[c])) expectedL1 |= (1u << c);
+          }
+          ASSERT_EQ(expectedL2, overlappingChildren<unibn::L2Distance<Point3f> >(probes[p], rad, rad * rad, node));
+          ASSERT_EQ(expectedL1, overlappingChildren<unibn::L1Distance<Point3f> >(probes[p], rad, rad, node));
+        }
+      }
+      // Exact face-tangent probe: query sits at distance == radius from child 0's +x face (num_less_extent == 2).
+      if (node->child[0] != 0)
+      {
+        const Octant* ch0 = node->child[0];
+        const float rad = 0.5f;
+        const Point3f faceTangent(ch0->x + ch0->extent + rad, ch0->y, ch0->z);
+        uint32_t expectedFace = 0;
+        for (uint32_t c = 0; c < 8; ++c)
+        {
+          if (node->child[c] != 0 && overlaps<unibn::L2Distance<Point3f> >(faceTangent, rad, rad * rad, node->child[c]))
+            expectedFace |= (1u << c);
+        }
+        ASSERT_EQ(expectedFace, overlappingChildren<unibn::L2Distance<Point3f> >(faceTangent, rad, rad * rad, node));
+      }
+      for (uint32_t c = 0; c < 8; ++c)
+      {
+        if (node->child[c] != 0) q.push(node->child[c]);
+      }
+    }
+  }
+
+  boost::mt11213b mtwister(9001);
+  boost::uniform_int<> uni_dist(0, N - 1);
+  const float radii[5] = {0.0f, 0.35f, 1.25f, 3.0f, 9.5f};
+
+  for (uint32_t r = 0; r < 5; ++r)
+  {
+    for (uint32_t i = 0; i < 15; ++i)
+    {
+      const Point3f& query = points[uni_dist(mtwister)];
+      std::vector<uint32_t> bfIdx;
+      std::vector<uint32_t> octIdx;
+      std::vector<float> octDist;
+
+      // 3-arg and 4-arg L2
+      bruteforce.radiusNeighbors<unibn::L2Distance<Point3f> >(query, radii[r], bfIdx);
+      octree.radiusNeighbors<unibn::L2Distance<Point3f> >(query, radii[r], octIdx);
+      ASSERT_TRUE(similarVectors(bfIdx, octIdx));
+
+      octree.radiusNeighbors<unibn::L2Distance<Point3f> >(query, radii[r], octIdx, octDist);
+      ASSERT_TRUE(similarVectors(bfIdx, octIdx));
+      ASSERT_EQ(octIdx.size(), octDist.size());
+      for (uint32_t k = 0; k < octIdx.size(); ++k)
+      {
+        ASSERT_EQ(unibn::L2Distance<Point3f>::compute(query, points[octIdx[k]]), octDist[k]);
+      }
+
+      // 4-arg L1
+      bruteforce.radiusNeighbors<unibn::L1Distance<Point3f> >(query, radii[r], bfIdx);
+      octree.radiusNeighbors<unibn::L1Distance<Point3f> >(query, radii[r], octIdx, octDist);
+      ASSERT_TRUE(similarVectors(bfIdx, octIdx));
+      ASSERT_EQ(octIdx.size(), octDist.size());
+      for (uint32_t k = 0; k < octIdx.size(); ++k)
+      {
+        ASSERT_EQ(unibn::L1Distance<Point3f>::compute(query, points[octIdx[k]]), octDist[k]);
+      }
+
+      // 4-arg Max
+      bruteforce.radiusNeighbors<unibn::MaxDistance<Point3f> >(query, radii[r], bfIdx);
+      octree.radiusNeighbors<unibn::MaxDistance<Point3f> >(query, radii[r], octIdx, octDist);
+      ASSERT_TRUE(similarVectors(bfIdx, octIdx));
+      ASSERT_EQ(octIdx.size(), octDist.size());
+      for (uint32_t k = 0; k < octIdx.size(); ++k)
+      {
+        ASSERT_EQ(unibn::MaxDistance<Point3f>::compute(query, points[octIdx[k]]), octDist[k]);
+      }
+    }
+  }
 }
 }
 
